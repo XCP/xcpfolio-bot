@@ -1,5 +1,5 @@
 import { CounterpartyService, AssetInfo } from './counterparty';
-import { BitcoinService, SignedTransaction } from './bitcoin';
+import { BitcoinService, SignedTransaction, InvalidTransactionIdError, TXID_HEX_REGEX } from './bitcoin';
 import { StateManager } from './state';
 import { OrderHistoryService, OrderStatus } from './order-history';
 import { NotificationService } from './notifications';
@@ -1275,13 +1275,25 @@ export class FulfillmentProcessor {
     // Upgrade existing recent delivery records without rescanning old orders.
     for (const order of await this.orderHistory.getOrders()) {
       if (!order.txid || watches[order.orderHash] ||
+          !TXID_HEX_REGEX.test(order.orderHash) || !TXID_HEX_REGEX.test(order.txid) ||
           !['confirmed', 'confirming', 'broadcasting'].includes(order.status) ||
           (order.confirmedBlock !== undefined && order.confirmedBlock <= tip - 12)) continue;
       watches[order.orderHash] = { txid: order.txid };
       await this.state.watchDelivery(order.orderHash, watches[order.orderHash]);
     }
     for (const [orderHash, watch] of Object.entries(watches)) {
-      const status = await this.bitcoin.getConfirmationStatus(watch.txid);
+      let status;
+      try {
+        status = await this.bitcoin.getConfirmationStatus(watch.txid);
+      } catch (error) {
+        if (error instanceof InvalidTransactionIdError || (error as { name?: string })?.name === 'InvalidTransactionIdError') {
+          console.warn(`Removing invalid delivery watch for ${orderHash} (invalid txid: ${watch.txid})`);
+          await this.state.finishDeliveryWatch(orderHash, false);
+          this.processingState.orderTransactions.delete(orderHash);
+          continue;
+        }
+        throw error;
+      }
       const hash = status?.confirmed && Number.isSafeInteger(status.block_height)
         ? await this.bitcoin.getCanonicalBlockHash(status.block_height!) : null;
       const result = deliveryState(status, hash, tip);

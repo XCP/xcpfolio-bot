@@ -7,6 +7,15 @@ import axios from 'axios';
 import type { ConfirmationStatus } from './chain-read';
 import { API_CONFIG, TX_SIZE, TIME, TX_LIMITS } from '../constants';
 
+export const TXID_HEX_REGEX = /^[a-f0-9]{64}$/i;
+
+export class InvalidTransactionIdError extends Error {
+  constructor(public readonly txid: string) {
+    super(`Invalid Bitcoin transaction id: ${txid}`);
+    this.name = 'InvalidTransactionIdError';
+  }
+}
+
 export interface UTXO {
   txid: string;
   vout: number;
@@ -484,12 +493,16 @@ export class BitcoinService {
   }
 
   async getConfirmationStatus(txid: string): Promise<ConfirmationStatus | null> {
+    if (!TXID_HEX_REGEX.test(txid)) {
+      throw new InvalidTransactionIdError(txid);
+    }
     try {
       const response = await axios.get<ConfirmationStatus>(`${MEMPOOL_API}/tx/${txid}/status`, { timeout: 15000 });
       if (typeof response.data?.confirmed !== 'boolean') throw new Error('Invalid transaction status');
       return response.data;
     } catch (error) {
       if (axios.isAxiosError(error) && error.response?.status === 404) return null;
+      if (axios.isAxiosError(error) && error.response?.status === 400) throw new InvalidTransactionIdError(txid);
       throw error;
     }
   }
