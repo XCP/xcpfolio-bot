@@ -5,6 +5,37 @@
 
 import { Redis } from '@upstash/redis';
 
+const ORDER_HASH_REGEX = /^[0-9a-f]{64}$/i;
+const VALID_ORDER_STATUSES = new Set<OrderStatus['status']>([
+  'unconfirmed',
+  'listing',
+  'pending',
+  'processing',
+  'broadcasting',
+  'confirming',
+  'confirmed',
+  'failed',
+  'permanently_failed',
+]);
+
+function isValidOrderHash(value: unknown): value is string {
+  return typeof value === 'string' && ORDER_HASH_REGEX.test(value);
+}
+
+function parseOrderIndex(indexData: unknown): string[] {
+  if (!indexData) return [];
+  if (Array.isArray(indexData)) {
+    return indexData.filter((item): item is string => typeof item === 'string');
+  }
+  if (typeof indexData === 'string') {
+    const parsed = JSON.parse(indexData);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : [];
+  }
+  return [];
+}
+
 export interface OrderStatus {
   orderHash: string;  // Our sell order hash (primary key)
   matchHash?: string;  // Buyer's buy order hash
@@ -78,17 +109,40 @@ export class OrderHistoryService {
 
     try {
       // Get order index
-      const indexData = await this.redis.get<string[]>('order-index');
-      if (indexData && Array.isArray(indexData)) {
+      const rawIndexData = await this.redis.get('order-index');
+      const indexData = parseOrderIndex(rawIndexData);
+      if (indexData.length > 0 || rawIndexData) {
         const orders = new Map<string, OrderStatus>();
-        
-        // Load each order
+        const validHashes: string[] = [];
+        const seenValid = new Set<string>();
+        const invalidHashes: string[] = [];
+        let indexNeedsRewrite = false;
+
+        // Load each valid order and scrub synthetic/invalid hashes
         for (const hash of indexData) {
+          if (!isValidOrderHash(hash)) {
+            invalidHashes.push(hash);
+            indexNeedsRewrite = true;
+            continue;
+          }
+          if (seenValid.has(hash)) {
+            indexNeedsRewrite = true;
+            continue;
+          }
+          seenValid.add(hash);
+
           const order = await this.redis.hgetall(`order:${hash}`);
-          if (order) {
+          if (order && Object.keys(order).length > 0) {
+            const status = typeof order.status === 'string' ? order.status as OrderStatus['status'] : undefined;
+            if (!status || !VALID_ORDER_STATUSES.has(status)) {
+              invalidHashes.push(hash);
+              indexNeedsRewrite = true;
+              continue;
+            }
             // Parse numeric fields from Redis strings
             const parsedOrder: OrderStatus = {
               ...order,
+              status,
               price: typeof order.price === 'string' ? parseFloat(order.price) : order.price,
               purchasedAt: typeof order.purchasedAt === 'string' ? parseInt(order.purchasedAt) : order.purchasedAt,
               lastUpdated: typeof order.lastUpdated === 'string' ? parseInt(order.lastUpdated) : order.lastUpdated,
@@ -100,11 +154,19 @@ export class OrderHistoryService {
               confirmations: order.confirmations ? (typeof order.confirmations === 'string' ? parseInt(order.confirmations) : order.confirmations) : undefined,
               retryCount: order.retryCount ? (typeof order.retryCount === 'string' ? parseInt(order.retryCount) : order.retryCount) : undefined,
             } as OrderStatus;
-            
+
             orders.set(hash, parsedOrder);
+            validHashes.push(hash);
           }
         }
-        
+
+        if (indexNeedsRewrite) {
+          await Promise.allSettled(invalidHashes.map(badHash => this.redis.del(`order:${badHash}`)));
+          await this.redis.set('order-index', JSON.stringify(validHashes.slice(0, this.maxOrders)), {
+            ex: 60 * 60 * 24 * 7
+          });
+        }
+
         this.orders = orders;
         this.lastCacheTime = Date.now();
         return orders;
@@ -119,7 +181,7 @@ export class OrderHistoryService {
   private async saveHistory(): Promise<void> {
     try {
       // Get existing index from Redis first
-      const existingIndex = await this.redis.get<string[]>('order-index') || [];
+      const existingIndex = parseOrderIndex(await this.redis.get('order-index')).filter(isValidOrderHash);
       const existingSet = new Set(existingIndex);
       
       // Save all orders in memory (they've been updated/added)

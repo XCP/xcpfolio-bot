@@ -1,11 +1,36 @@
 // Vercel serverless function entry point for cron job
+const crypto = require('crypto');
 const { FulfillmentProcessor } = require('../dist/services/fulfillment');
 const { ConfirmationMonitor } = require('../dist/services/confirmation-monitor');
 const { OrderMaintenanceService } = require('../dist/services/order-maintenance');
 const { NotificationService } = require('../dist/services/notifications');
 const { loadPrices } = require('../dist/services/prices');
 
+function isAuthorizedCronRequest(req) {
+  const cronSecret = process.env.CRON_SECRET?.trim();
+  if (!cronSecret) {
+    return true;
+  }
+  const expected = `Bearer ${cronSecret}`;
+  const provided = typeof req.headers?.authorization === 'string' ? req.headers.authorization : '';
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
 module.exports = async (req, res) => {
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    res.setHeader('Allow', 'GET, POST');
+    return res.status(405).json({ success: false, error: 'Method not allowed' });
+  }
+
+  if (!isAuthorizedCronRequest(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized' });
+  }
+
   console.log('Cron job triggered:', new Date().toISOString());
 
   try {
