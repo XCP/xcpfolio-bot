@@ -1,10 +1,135 @@
 import axios from 'axios';
 import { freshCounterpartyUrl } from './chain-read';
+import { NotificationLevel, NotificationService } from './notifications';
 import { Order, Issuance, Block } from '../types';
 import { UTXO } from './bitcoin';
 import { API_CONFIG, API_RETRY, ASSET_CONFIG, STATUS } from '../constants';
 
 const API_BASE = process.env.COUNTERPARTY_API || API_CONFIG.COUNTERPARTY.DEFAULT_URL;
+
+const warnedProtocolStatuses = new Set<string>();
+
+export class CounterpartyProtocolError extends Error {
+  public readonly protocolStatus: string;
+  public readonly requiredVersion?: string;
+  public readonly httpStatus?: number;
+  public readonly errorCode?: string;
+
+  constructor(
+    message: string,
+    protocolStatus: string,
+    requiredVersion?: string,
+    options?: { httpStatus?: number; errorCode?: string }
+  ) {
+    super(message);
+    this.name = 'CounterpartyProtocolError';
+    this.protocolStatus = protocolStatus;
+    this.requiredVersion = requiredVersion;
+    this.httpStatus = options?.httpStatus;
+    this.errorCode = options?.errorCode;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+function getHeader(headers: unknown, name: string): string | undefined {
+  if (!headers || typeof headers !== 'object') {
+    return undefined;
+  }
+
+  if (typeof (headers as { get?: unknown }).get === 'function') {
+    const value = (headers as { get: (key: string) => unknown }).get(name);
+    if (value !== undefined && value !== null) {
+      const first = Array.isArray(value) ? value[0] : value;
+      if (first !== undefined && first !== null) {
+        const trimmed = String(first).trim();
+        if (trimmed) return trimmed;
+      }
+    }
+  }
+
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (key.toLowerCase() === target && value !== undefined && value !== null) {
+      const first = Array.isArray(value) ? value[0] : value;
+      if (first !== undefined && first !== null) {
+        const trimmed = String(first).trim();
+        if (trimmed) return trimmed;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function extractProtocolHeaders(headers: unknown): {
+  protocolStatus?: string;
+  requiredVersion?: string;
+} {
+  const rawStatus = getHeader(headers, 'x-counterparty-protocol-status');
+  const requiredVersion = getHeader(headers, 'x-counterparty-required-version');
+  return {
+    protocolStatus: rawStatus ? rawStatus.toLowerCase() : undefined,
+    requiredVersion,
+  };
+}
+
+function getProtocolErrorCode(
+  data: unknown
+): 'protocol_upgrade_required' | 'protocol_status_unknown' | undefined {
+  if (!data || typeof data !== 'object') {
+    return undefined;
+  }
+
+  const rawError = (data as Record<string, unknown>).error;
+  const candidates: unknown[] = [rawError];
+  if (rawError && typeof rawError === 'object') {
+    const errObj = rawError as Record<string, unknown>;
+    candidates.push(errObj.code, errObj.error, errObj.type);
+  }
+
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const normalized = candidate.trim().toLowerCase();
+      if (
+        normalized === 'protocol_upgrade_required' ||
+        normalized === 'protocol_status_unknown'
+      ) {
+        return normalized;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function warnOncePerIsolate(
+  protocolStatus: 'stale' | 'bypassed',
+  endpoint: string,
+  requiredVersion?: string
+): void {
+  if (warnedProtocolStatuses.has(protocolStatus)) {
+    return;
+  }
+  warnedProtocolStatuses.add(protocolStatus);
+  const versionNote = requiredVersion ? ` (required version: ${requiredVersion})` : '';
+  console.warn(
+    `[Counterparty API] Protocol compatibility status is '${protocolStatus}'${versionNote} on ${endpoint}`
+  );
+}
+
+async function notifyProtocolOnce(
+  dedupeKey: string,
+  cooldownSeconds: number,
+  message: string,
+  level: NotificationLevel,
+  details: Record<string, unknown>
+): Promise<void> {
+  try {
+    await NotificationService.sendOnce(dedupeKey, cooldownSeconds, message, level, details);
+  } catch (error) {
+    console.error(`[Counterparty API] Failed to send '${dedupeKey}' notification:`, error);
+  }
+}
 
 export interface ComposeIssuanceParams {
   source: string;
@@ -64,6 +189,37 @@ export class CounterpartyService {
     this.apiBase = apiBase || API_BASE;
   }
 
+  private async handleResponseProtocolHeaders(
+    headers: unknown,
+    endpoint: string
+  ): Promise<void> {
+    const { protocolStatus, requiredVersion } = extractProtocolHeaders(headers);
+    if (!protocolStatus) {
+      return;
+    }
+
+    if (protocolStatus === 'upgrade_pending') {
+      const versionNote = requiredVersion ? ` (required version: ${requiredVersion})` : '';
+      console.warn(
+        `[Counterparty API] Protocol upgrade pending${versionNote} on ${endpoint}`
+      );
+      await notifyProtocolOnce(
+        'counterparty-upgrade-pending',
+        24 * 3600,
+        `⚠️ Counterparty Core protocol upgrade pending${versionNote}`,
+        'warning',
+        {
+          protocolStatus,
+          ...(requiredVersion ? { requiredVersion } : {}),
+          endpoint,
+          apiBase: this.apiBase,
+        }
+      );
+    } else if (protocolStatus === 'stale' || protocolStatus === 'bypassed') {
+      warnOncePerIsolate(protocolStatus, endpoint, requiredVersion);
+    }
+  }
+
   /**
    * Make a request to the Counterparty API with retry for transient errors
    */
@@ -101,6 +257,7 @@ export class CounterpartyService {
         }
 
         const response = await axios(config);
+        await this.handleResponseProtocolHeaders(response.headers, endpoint);
 
         if (response.data.error) {
           throw new Error(response.data.error.message || 'API error');
@@ -110,6 +267,81 @@ export class CounterpartyService {
       } catch (error) {
         if (axios.isAxiosError(error)) {
           const status = error.response?.status;
+          const { protocolStatus, requiredVersion: headerRequiredVersion } =
+            extractProtocolHeaders(error.response?.headers);
+          const protocolErrorCode = getProtocolErrorCode(error.response?.data);
+          const dataRequiredVersion =
+            typeof error.response?.data?.required_version === 'string' &&
+            error.response.data.required_version.trim()
+              ? error.response.data.required_version.trim()
+              : undefined;
+          const requiredVersion = headerRequiredVersion || dataRequiredVersion;
+
+          if (protocolStatus === 'stale' || protocolStatus === 'bypassed') {
+            warnOncePerIsolate(protocolStatus, endpoint, requiredVersion);
+          }
+
+          const isProtocolBlockedStatus =
+            status === 503 &&
+            (protocolStatus === 'incompatible' || protocolStatus === 'unknown');
+          const isProtocolBlockedCode =
+            protocolErrorCode === 'protocol_upgrade_required' ||
+            protocolErrorCode === 'protocol_status_unknown';
+
+          if (isProtocolBlockedStatus || isProtocolBlockedCode) {
+            const effectiveStatus =
+              protocolStatus === 'incompatible' || protocolStatus === 'unknown'
+                ? protocolStatus
+                : protocolErrorCode === 'protocol_upgrade_required'
+                  ? 'incompatible'
+                  : 'unknown';
+
+            const detail =
+              error.response?.data?.message ||
+              (typeof error.response?.data?.error === 'object'
+                ? error.response?.data?.error?.message
+                : undefined) ||
+              (typeof error.response?.data?.error === 'string'
+                ? error.response?.data?.error
+                : undefined) ||
+              error.message;
+
+            const versionPart = requiredVersion ? `, requiredVersion=${requiredVersion}` : '';
+            const errorMessage =
+              effectiveStatus === 'incompatible'
+                ? `Counterparty protocol upgrade required (status=${effectiveStatus}${versionPart}): ${detail}`
+                : `Counterparty protocol status unknown (status=${effectiveStatus}${versionPart}): ${detail}`;
+
+            console.error('[Counterparty API] Protocol compatibility block (failing fast, no retry):', {
+              status,
+              protocolStatus: effectiveStatus,
+              requiredVersion,
+              errorCode: protocolErrorCode,
+              endpoint,
+              url: error.config?.url,
+            });
+
+            await notifyProtocolOnce(
+              'counterparty-protocol-incompatible',
+              6 * 3600,
+              `🚨 Counterparty API blocked (${effectiveStatus}${requiredVersion ? `, required ${requiredVersion}` : ''})`,
+              'critical',
+              {
+                protocolStatus: effectiveStatus,
+                ...(requiredVersion ? { requiredVersion } : {}),
+                ...(protocolErrorCode ? { errorCode: protocolErrorCode } : {}),
+                httpStatus: status ?? 'unknown',
+                endpoint,
+                apiBase: this.apiBase,
+              }
+            );
+
+            throw new CounterpartyProtocolError(errorMessage, effectiveStatus, requiredVersion, {
+              httpStatus: status,
+              errorCode: protocolErrorCode,
+            });
+          }
+
           const isRetryableStatus = status !== undefined &&
             (API_RETRY.RETRYABLE_STATUS_CODES as readonly number[]).includes(status);
           // Axios reports prematurely closed response bodies as ERR_BAD_RESPONSE.
@@ -281,6 +513,9 @@ export class CounterpartyService {
 
       return this.hasUnconfirmedTransfer(asset, toAddress, fromAddress);
     } catch (error) {
+      if (error instanceof CounterpartyProtocolError) {
+        throw error;
+      }
       console.error('Error checking for asset transfer:', error);
       // Fallback to original method
       const issuances = await this.getAssetIssuances(asset);
